@@ -28,6 +28,7 @@ export interface Job {
   pauseState?: "requested" | "paused";
   completedFrames: number;
   warmedFrames: number;
+  replayUntil?: number;
   encodedFrames: number;
   currentFrame?: number;
   manifest?: ExportManifest;
@@ -47,6 +48,22 @@ export async function exportJob(
     job.stage = s;
     await changed();
   };
+  const saved = job.completedFrames;
+  if (job.plan) {
+    job.stage = "validating";
+    if (
+      !Number.isSafeInteger(saved) ||
+      saved < 0 ||
+      saved > job.plan.frameCount
+    )
+      throw new Error("暂停记录中的帧数无效");
+    await validateFrames(
+      path.join(directory, "frames"),
+      job.config,
+      { ...job.plan, frameCount: saved },
+      signal,
+    );
+  }
   await stage("loading");
   const target = await openTarget(job.config, signal);
   let pending: Promise<void> | undefined;
@@ -56,9 +73,16 @@ export async function exportJob(
     await write;
   };
   try {
+    const plan = planFrames(job.config, target.manifest);
+    if (
+      job.plan &&
+      (JSON.stringify(job.plan) !== JSON.stringify(plan) ||
+        JSON.stringify(job.manifest) !== JSON.stringify(target.manifest))
+    )
+      throw new Error("网页动画信息已变化，请恢复原网页后继续或新建任务");
     job.browserVersion = target.browser.version();
     job.manifest = target.manifest;
-    job.plan = planFrames(job.config, target.manifest);
+    job.plan = plan;
     await stage("preparing");
     const session = await target.page.context().newCDPSession(target.page);
     // 独立截图会话需同步 Playwright 的设备像素比，否则高分屏截图会退回布局尺寸
@@ -73,13 +97,14 @@ export async function exportJob(
     target.assertHealthy();
     const framesDir = path.join(directory, "frames");
     await mkdir(framesDir, { recursive: true });
-    const firstRenderIndex = target.manifest.supportsSeeking
-      ? job.plan.firstIndex
-      : 0;
+    const nextFrame = plan.firstIndex + saved;
+    const firstRenderIndex = target.manifest.supportsSeeking ? nextFrame : 0;
+    job.warmedFrames = 0;
+    job.replayUntil = firstRenderIndex < nextFrame ? nextFrame : undefined;
     await target.page.addStyleTag({
       content: "* { caret-color: transparent !important }",
     });
-    await stage(job.plan.warmupCount ? "warming" : "rendering");
+    await stage(job.replayUntil ? "warming" : "rendering");
     for (let index = firstRenderIndex; index < job.plan.endIndex; index++) {
       if (job.pauseState) {
         await flush();
@@ -87,8 +112,11 @@ export async function exportJob(
       }
       signal.throwIfAborted();
       job.currentFrame = index;
-      if (index === job.plan.firstIndex && job.stage === "warming")
+      if (index === nextFrame && job.stage === "warming") {
+        job.replayUntil = undefined;
+        job.warmedFrames = plan.warmupCount;
         await stage("rendering");
+      }
       await bounded(
         target.page.evaluate(async (frame) => {
           await window.__VIDEO_EXPORT__!.renderFrame(frame);
@@ -98,7 +126,8 @@ export async function exportJob(
         signal,
       );
       target.assertHealthy();
-      if (index < job.plan.firstIndex) job.warmedFrames++;
+      // 顺序动画重放已保存的部分，只推进网页状态，不覆盖已有 PNG
+      if (index < nextFrame) job.warmedFrames++;
       else {
         const { data } = await bounded(
           session.send("Page.captureScreenshot", {

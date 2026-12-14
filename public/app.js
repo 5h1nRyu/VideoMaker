@@ -101,7 +101,7 @@ function card(job) {
       "span",
       `status ${job.stage}`,
       job.pauseState === "paused"
-        ? "已暂停"
+        ? "已暂停 · 可重启续导"
         : job.pauseState
           ? "正在暂停"
           : stages[job.stage],
@@ -122,8 +122,11 @@ function card(job) {
       text = stages[job.stage];
     if (plan) {
       if (job.stage === "warming") {
-        ratio = job.warmedFrames / Math.max(1, plan.warmupCount);
-        text = `预推进 ${job.warmedFrames} / ${plan.warmupCount} 帧`;
+        const total = job.replayUntil ?? plan.warmupCount;
+        ratio = job.warmedFrames / Math.max(1, total);
+        text = job.completedFrames
+          ? `恢复网页状态 ${job.warmedFrames} / ${total} 帧 · 已保存 ${job.completedFrames} 帧`
+          : `预推进 ${job.warmedFrames} / ${total} 帧`;
       } else if (job.stage === "rendering") {
         ratio = job.completedFrames / plan.frameCount;
         text = `截图 ${job.completedFrames} / ${plan.frameCount} 帧`;

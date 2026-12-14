@@ -17,7 +17,7 @@ const terminal = new Set(["completed", "failed", "cancelled"]);
 export class Jobs {
   root: string;
   items = new Map<string, Job>();
-  queue: Array<{ job: Job; encodeOnly: boolean }> = [];
+  queue: Array<{ job: Job; encodeOnly: boolean; resumed?: boolean }> = [];
   active?: { job: Job; controller: AbortController; wake?: () => void };
   running?: Promise<void>;
   stopping = false;
@@ -95,7 +95,12 @@ export class Jobs {
         );
         if (job.id !== entry.name) continue;
         job.config = parseConfig(job.config);
-        if (!terminal.has(job.stage)) {
+        const savedPause =
+          job.pauseState === "paused" &&
+          ["warming", "rendering"].includes(job.stage) &&
+          job.plan &&
+          job.manifest;
+        if (!terminal.has(job.stage) && !savedPause) {
           job.pauseState = undefined;
           job.error = {
             stage: job.stage,
@@ -169,7 +174,28 @@ export class Jobs {
       return job;
     });
   }
-  setPaused(id: string, paused: boolean) {
+  async setPaused(id: string, paused: boolean) {
+    const saved = this.get(id);
+    if (
+      !paused &&
+      saved.pauseState === "paused" &&
+      this.active?.job !== saved
+    ) {
+      return this.mutate(async () => {
+        if (this.stopping || this.queue.length >= 5)
+          throw new Error("队列已满或服务正在退出");
+        saved.error = undefined;
+        saved.pauseState = undefined;
+        saved.stage = "queued";
+        this.queue.push({
+          job: saved,
+          resumed: true,
+          encodeOnly: saved.completedFrames === saved.plan?.frameCount,
+        });
+        this.kick();
+        return saved;
+      });
+    }
     const active = this.active;
     if (
       !active ||
@@ -189,7 +215,7 @@ export class Jobs {
   private async checkpoint(job: Job, signal: AbortSignal) {
     while (job.pauseState) {
       signal.throwIfAborted();
-      job.pauseState = "paused";
+
       const active = this.active!;
       const promise = new Promise<void>((resolve) => {
         active.wake = resolve;
@@ -197,7 +223,10 @@ export class Jobs {
       const resolve = active.wake!;
       signal.addEventListener("abort", resolve, { once: true });
       try {
-        await this.save(job);
+        // 记录原子替换成功后再通知界面可以退出
+        await this.save({ ...job, pauseState: "paused" });
+        if (job.pauseState) job.pauseState = "paused";
+        if (this.stopping) this.active?.controller.abort();
         await promise;
       } finally {
         signal.removeEventListener("abort", resolve);
@@ -210,7 +239,8 @@ export class Jobs {
     return this.mutate(async () => {
       const job = this.get(id);
       if (this.active?.job.id === id) this.active.controller.abort();
-      else if (job.stage === "queued") {
+      else if (job.stage === "queued" || job.pauseState === "paused") {
+        job.pauseState = undefined;
         this.queue = this.queue.filter((item) => item.job.id !== id);
         job.stage = "cancelled";
         await this.save(job);
@@ -228,6 +258,7 @@ export class Jobs {
   async drain() {
     while (this.queue.length && !this.stopping) {
       const { job, encodeOnly } = this.queue.shift()!;
+      const restoring = !encodeOnly && !!job.plan;
       const controller = new AbortController();
       this.active = { job, controller };
       try {
@@ -239,13 +270,29 @@ export class Jobs {
           () => this.checkpoint(job, controller.signal),
         );
       } catch (e) {
+        if (
+          this.stopping &&
+          job.pauseState === "paused" &&
+          controller.signal.aborted
+        )
+          continue;
         job.pauseState = undefined;
         job.error = {
           stage: job.stage,
           frame: job.currentFrame,
           message: (e as Error).message,
         };
-        job.stage = controller.signal.aborted ? "cancelled" : "failed";
+        if (
+          restoring &&
+          !controller.signal.aborted &&
+          ["validating", "loading", "preparing"].includes(job.stage)
+        ) {
+          job.stage =
+            job.replayUntil || (!job.completedFrames && job.plan?.warmupCount)
+              ? "warming"
+              : "rendering";
+          job.pauseState = "paused";
+        } else job.stage = controller.signal.aborted ? "cancelled" : "failed";
         try {
           await this.save(job);
         } catch (error) {
@@ -258,9 +305,12 @@ export class Jobs {
   }
   async close() {
     this.stopping = true;
-    this.active?.controller.abort();
+    if (this.active?.job.pauseState !== "requested")
+      this.active?.controller.abort();
     await this.running;
-    for (const { job } of this.queue) {
+    for (const { job, resumed } of this.queue) {
+      // 尚未开始的续导任务在磁盘上仍保留暂停记录
+      if (resumed) continue;
       job.stage = "cancelled";
       await this.save(job);
     }

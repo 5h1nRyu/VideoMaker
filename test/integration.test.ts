@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { stat, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -228,6 +228,51 @@ test(
         for (let i = 0; i < 30; i++)
           assert.equal(await hash(job, i), await hash(reference, i));
       });
+      for (const url of [base + "/example/", fixtureBase + "/slow"]) {
+        await t.test("重启后保留暂停任务并续导 " + url, async () => {
+          const dir = await mkdtemp(path.join(os.tmpdir(), "vm-resume-"));
+          let service = await createApp(dir);
+          try {
+            const options = { startMs: 200, endMs: 700 };
+            const original = await service.jobs.create(cfg(url, options));
+            await until(
+              () => original,
+              (j) => j.completedFrames >= 2,
+            );
+            await service.jobs.setPaused(original.id, true);
+            await until(
+              () => original,
+              (j) => j.pauseState === "paused",
+            );
+            const count = original.completedFrames;
+            const file = (i: number) =>
+              path.join(dir, original.id, "frames", frameFilename(i));
+            const time = (await stat(file(0))).mtimeMs;
+            await service.close();
+            service = await createApp(dir);
+            const resumed = service.jobs.get(original.id);
+            assert.equal(resumed.pauseState, "paused");
+            assert.equal(resumed.completedFrames, count);
+            assert.ok(count < 30);
+            await service.jobs.setPaused(resumed.id, false);
+            await service.jobs.running;
+            assert.equal(resumed.stage, "completed", resumed.error?.message);
+            assert.equal(resumed.video?.frames, 30);
+            assert.equal((await stat(file(0))).mtimeMs, time);
+            const ref = await exported(url, options);
+            for (let i = 0; i < 30; i++)
+              assert.equal(
+                createHash("sha256")
+                  .update(await readFile(file(i)))
+                  .digest("hex"),
+                await hash(ref, i),
+              );
+          } finally {
+            await service.close();
+            await rm(dir, { recursive: true, force: true });
+          }
+        });
+      }
       await t.test("取消运行中任务和排队任务", async () => {
         const slow = await app.jobs.create(
           cfg(fixtureBase + "/slow", { endMs: 10000 }),
@@ -239,7 +284,7 @@ test(
           () => slow,
           (j) => j.completedFrames >= 1,
         );
-        app.jobs.setPaused(slow.id, true);
+        await app.jobs.setPaused(slow.id, true);
         await until(
           () => slow,
           (j) => j.pauseState === "paused",

@@ -171,7 +171,7 @@ export async function createApp(
           (action === "pause" || action === "resume")
         ) {
           await body(req);
-          json(res, 200, jobs.setPaused(id, action === "pause"));
+          json(res, 200, await jobs.setPaused(id, action === "pause"));
           return;
         }
         if (req.method === "POST" && action === "cancel") {

@@ -95,7 +95,18 @@ function card(job) {
     element("h3", "", job.manifest?.name || "网页动画"),
     element("small", "", new Date(job.createdAt).toLocaleString()),
   );
-  head.append(title, element("span", `status ${job.stage}`, stages[job.stage]));
+  head.append(
+    title,
+    element(
+      "span",
+      `status ${job.stage}`,
+      job.pauseState === "paused"
+        ? "已暂停"
+        : job.pauseState
+          ? "正在暂停"
+          : stages[job.stage],
+    ),
+  );
   node.append(head);
   const c = job.config,
     plan = job.plan;
@@ -149,6 +160,12 @@ function card(job) {
           preset: $("preset").value,
         }),
       ),
+    );
+  if (["warming", "rendering"].includes(job.stage))
+    actions.append(
+      job.pauseState
+        ? button("继续导出", () => api(base + "/resume", {}))
+        : button("暂停导出", () => api(base + "/pause", {})),
     );
   if (!terminal(job.stage))
     actions.append(button("取消任务", () => api(base + "/cancel", {})));

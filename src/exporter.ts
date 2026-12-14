@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ExportConfig, FramePlan } from "./config.ts";
 import type { ExportManifest } from "./protocol.ts";
@@ -25,6 +25,7 @@ export interface Job {
   updatedAt: string;
   config: ExportConfig;
   stage: Stage;
+  pauseState?: "requested" | "paused";
   completedFrames: number;
   warmedFrames: number;
   encodedFrames: number;
@@ -40,6 +41,7 @@ export async function exportJob(
   directory: string,
   signal: AbortSignal,
   changed: () => Promise<void>,
+  checkpoint: () => Promise<void> = async () => {},
 ) {
   const stage = async (s: Stage) => {
     job.stage = s;
@@ -47,11 +49,26 @@ export async function exportJob(
   };
   await stage("loading");
   const target = await openTarget(job.config, signal);
+  let pending: Promise<void> | undefined;
+  const flush = async () => {
+    const write = pending;
+    pending = undefined;
+    await write;
+  };
   try {
     job.browserVersion = target.browser.version();
     job.manifest = target.manifest;
     job.plan = planFrames(job.config, target.manifest);
     await stage("preparing");
+    const session = await target.page.context().newCDPSession(target.page);
+    // 独立截图会话需同步 Playwright 的设备像素比，否则高分屏截图会退回布局尺寸
+    if (job.config.deviceScaleFactor !== 1) {
+      await session.send("Emulation.setDeviceMetricsOverride", {
+        ...job.config.viewport,
+        deviceScaleFactor: job.config.deviceScaleFactor,
+        mobile: false,
+      });
+    }
     await prepareTarget(target.page, job.config, signal);
     target.assertHealthy();
     const framesDir = path.join(directory, "frames");
@@ -59,11 +76,19 @@ export async function exportJob(
     const firstRenderIndex = target.manifest.supportsSeeking
       ? job.plan.firstIndex
       : 0;
+    await target.page.addStyleTag({
+      content: "* { caret-color: transparent !important }",
+    });
     await stage(job.plan.warmupCount ? "warming" : "rendering");
     for (let index = firstRenderIndex; index < job.plan.endIndex; index++) {
+      if (job.pauseState) {
+        await flush();
+        await checkpoint();
+      }
       signal.throwIfAborted();
       job.currentFrame = index;
-      if (index === job.plan.firstIndex) await stage("rendering");
+      if (index === job.plan.firstIndex && job.stage === "warming")
+        await stage("rendering");
       await bounded(
         target.page.evaluate(async (frame) => {
           await window.__VIDEO_EXPORT__!.renderFrame(frame);
@@ -75,24 +100,43 @@ export async function exportJob(
       target.assertHealthy();
       if (index < job.plan.firstIndex) job.warmedFrames++;
       else {
-        await target.page.screenshot({
-          path: path.join(framesDir, frameFilename(job.completedFrames)),
-          type: "png",
-          fullPage: false,
-          scale: "device",
-          animations: "allow",
-          caret: "hide",
-          omitBackground: false,
-          timeout: job.config.timeoutMs,
-        });
+        const { data } = await bounded(
+          session.send("Page.captureScreenshot", {
+            format: "png",
+            optimizeForSpeed: true,
+          }),
+          job.config.timeoutMs,
+          `截图(${index})`,
+          signal,
+        );
         target.assertHealthy();
-        job.completedFrames++;
+        // 最多保留一个写入任务，上一帧落盘后才提交下一帧
+        await flush();
+        signal.throwIfAborted();
+        const file = path.join(framesDir, frameFilename(job.completedFrames));
+        pending = writeFile(file, Buffer.from(data, "base64")).then(
+          () => {
+            job.completedFrames++;
+          },
+          (error) => {
+            job.currentFrame = index;
+            throw error;
+          },
+        );
+        // 下一次 flush 负责传播写入异常
+        void pending.catch(() => {});
       }
-      // 顺序推进；保存进度不必等到整个任务结束。
-      if (index % 10 === 0 || index + 1 === job.plan.endIndex) await changed();
+      if ((index + 1) % 30 === 0) await changed();
     }
+    await flush();
+    await checkpoint();
+    job.stage = "validating";
   } finally {
-    await target.close();
+    try {
+      await flush();
+    } finally {
+      await target.close();
+    }
   }
   signal.throwIfAborted();
   await encodeJob(job, directory, signal, changed);

@@ -18,7 +18,7 @@ export class Jobs {
   root: string;
   items = new Map<string, Job>();
   queue: Array<{ job: Job; encodeOnly: boolean }> = [];
-  active?: { job: Job; controller: AbortController };
+  active?: { job: Job; controller: AbortController; wake?: () => void };
   running?: Promise<void>;
   stopping = false;
   private mutating = false;
@@ -96,6 +96,7 @@ export class Jobs {
         if (job.id !== entry.name) continue;
         job.config = parseConfig(job.config);
         if (!terminal.has(job.stage)) {
+          job.pauseState = undefined;
           job.error = {
             stage: job.stage,
             frame: job.currentFrame,
@@ -168,6 +169,43 @@ export class Jobs {
       return job;
     });
   }
+  setPaused(id: string, paused: boolean) {
+    const active = this.active;
+    if (
+      !active ||
+      active.job.id !== id ||
+      active.controller.signal.aborted ||
+      !["warming", "rendering"].includes(active.job.stage)
+    )
+      throw new Error("仅可暂停或继续预推进和逐帧截图中的任务");
+    const { job } = active;
+    if (paused) job.pauseState ??= "requested";
+    else {
+      job.pauseState = undefined;
+      active.wake?.();
+    }
+    return job;
+  }
+  private async checkpoint(job: Job, signal: AbortSignal) {
+    while (job.pauseState) {
+      signal.throwIfAborted();
+      job.pauseState = "paused";
+      const active = this.active!;
+      const promise = new Promise<void>((resolve) => {
+        active.wake = resolve;
+      });
+      const resolve = active.wake!;
+      signal.addEventListener("abort", resolve, { once: true });
+      try {
+        await this.save(job);
+        await promise;
+      } finally {
+        signal.removeEventListener("abort", resolve);
+        active.wake = undefined;
+      }
+    }
+    signal.throwIfAborted();
+  }
   async cancel(id: string) {
     return this.mutate(async () => {
       const job = this.get(id);
@@ -198,8 +236,10 @@ export class Jobs {
           this.directory(job.id),
           controller.signal,
           () => this.save(job),
+          () => this.checkpoint(job, controller.signal),
         );
       } catch (e) {
+        job.pauseState = undefined;
         job.error = {
           stage: job.stage,
           frame: job.currentFrame,

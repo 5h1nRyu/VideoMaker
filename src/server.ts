@@ -151,7 +151,7 @@ export async function createApp(
         return;
       }
       const match =
-        /^\/api\/jobs\/([\da-f-]{36})(?:\/(cancel|reencode|video\.mp4|job\.json|frame))?$/.exec(
+        /^\/api\/jobs\/([\da-f-]{36})(?:\/(pause|resume|cancel|reencode|video\.mp4|job\.json|frame))?$/.exec(
           route,
         );
       if (match) {
@@ -164,6 +164,14 @@ export async function createApp(
         const job = jobs.get(id);
         if (req.method === "GET" && !action) {
           json(res, 200, job);
+          return;
+        }
+        if (
+          req.method === "POST" &&
+          (action === "pause" || action === "resume")
+        ) {
+          await body(req);
+          json(res, 200, jobs.setPaused(id, action === "pause"));
           return;
         }
         if (req.method === "POST" && action === "cancel") {

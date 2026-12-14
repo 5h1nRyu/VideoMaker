@@ -189,6 +189,45 @@ test(
         await finish(absent);
         assert.match(absent.error!.message, /未找到/);
       });
+      await t.test("暂停保留顺序网页状态，继续导出不丢帧", async () => {
+        const job = await app.jobs.create(
+          cfg(fixtureBase + "/slow", { startMs: 500 }),
+        );
+        const action = async (name: string) => {
+          const response = await fetch(`${base}/api/jobs/${job.id}/${name}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          assert.equal(response.status, 200);
+        };
+        for (const stage of ["warming", "rendering"]) {
+          await until(
+            () => job,
+            (j) =>
+              j.stage === stage &&
+              (stage === "warming" ? j.warmedFrames : j.completedFrames) > 0,
+          );
+          await action("pause");
+          await until(
+            () => job,
+            (j) => j.pauseState === "paused",
+          );
+          const counts = [job.warmedFrames, job.completedFrames];
+          await pause(150);
+          assert.deepEqual([job.warmedFrames, job.completedFrames], counts);
+          await action("resume");
+        }
+        await finish(job);
+        assert.equal(job.stage, "completed", job.error?.message);
+        assert.equal(job.warmedFrames, 30);
+        assert.equal(job.video?.frames, 30);
+        const reference = await exported(fixtureBase + "/sequential", {
+          startMs: 500,
+        });
+        for (let i = 0; i < 30; i++)
+          assert.equal(await hash(job, i), await hash(reference, i));
+      });
       await t.test("取消运行中任务和排队任务", async () => {
         const slow = await app.jobs.create(
           cfg(fixtureBase + "/slow", { endMs: 10000 }),
@@ -199,6 +238,11 @@ test(
         await until(
           () => slow,
           (j) => j.completedFrames >= 1,
+        );
+        app.jobs.setPaused(slow.id, true);
+        await until(
+          () => slow,
+          (j) => j.pauseState === "paused",
         );
         await app.jobs.cancel(slow.id);
         await finish(slow);
